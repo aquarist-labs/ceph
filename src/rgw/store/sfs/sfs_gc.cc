@@ -19,17 +19,20 @@
 
 namespace rgw::sal::sfs {
 
+SFSGC::SFSGC(CephContext *_cctx, SFStore *_store)
+  : cct(_cctx),
+    store(_store) {
+  worker = std::make_unique<GCWorker>(this, cct, this);
+  worker->create("rgw_gc");
+  down_flag = false;
+}
+
 SFSGC::~SFSGC() {
-  stop_processor();
-  finalize();
-}
-
-void SFSGC::initialize(CephContext *_cct, SFStore *_store) {
-  cct = _cct;
-  store = _store;
-}
-
-void SFSGC::finalize() {
+  down_flag = true;
+  if (worker) {
+    worker->stop();
+    worker->join();
+  }
 }
 
 int SFSGC::process() {
@@ -47,21 +50,6 @@ int SFSGC::process() {
 
 bool SFSGC::going_down() {
   return down_flag;
-}
-
-void SFSGC::start_processor() {
-  worker = new GCWorker(this, cct, this);
-  worker->create("rgw_gc");
-}
-
-void SFSGC::stop_processor() {
-  down_flag = true;
-  if (worker) {
-    worker->stop();
-    worker->join();
-    delete worker;
-  }
-  worker = nullptr;
 }
 
 unsigned SFSGC::get_subsys() const

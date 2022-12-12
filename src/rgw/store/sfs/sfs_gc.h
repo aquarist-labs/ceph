@@ -13,6 +13,8 @@
  */
 #pragma once
 
+#include <memory>
+
 #include "rgw_sal.h"
 #include "rgw_sal_sfs.h"
 #include "store/sfs/types.h"
@@ -22,7 +24,7 @@ namespace rgw::sal::sfs {
 class SFSGC : public DoutPrefixProvider {
   CephContext *cct = nullptr;
   SFStore *store = nullptr;
-  std::atomic<bool> down_flag = { false };
+  std::atomic<bool> down_flag = { true };
   long int max_objects;
 
   class GCWorker : public Thread {
@@ -40,19 +42,14 @@ class SFSGC : public DoutPrefixProvider {
     void stop();
   };
 
-  GCWorker *worker = nullptr;
+  std::unique_ptr<GCWorker> worker = nullptr;
 public:
-  SFSGC() = default;
+  SFSGC(CephContext *, SFStore *);
   ~SFSGC();
-
-  void initialize(CephContext *_cct, SFStore *_store);
-  void finalize();
 
   int process();
 
   bool going_down();
-  void start_processor();
-  void stop_processor();
 
   CephContext *get_cct() const override { return store->ctx(); }
   unsigned get_subsys() const;

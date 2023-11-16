@@ -42,27 +42,12 @@ std::string generate_new_version_id(CephContext* ceph_context) {
 Object::Object(const rgw_obj_key& _key, const uuid_d& _uuid)
     : name(_key.name), instance(_key.instance), path(_uuid), deleted(false) {}
 
-Object* Object::create_for_immediate_deletion(const sqlite::DBObject& object) {
-  Object* result = new Object(object.name, object.uuid);
-  result->deleted = true;
-  return result;
-}
-
 void Object::delete_version_data(
     SFStore* store, const uuid_d& uuid, uint version_id
 ) {
   Object* result = new Object(rgw_obj_key(), uuid);
   result->version_id = version_id;
   result->delete_object_data(store);
-}
-
-Object* Object::create_for_query(
-    const std::string& name, const uuid_d& uuid, bool deleted, uint version_id
-) {
-  Object* result = new Object(name, uuid);
-  result->deleted = deleted;
-  result->version_id = version_id;
-  return result;
 }
 
 Object* Object::create_for_testing(const std::string& name) {
@@ -89,30 +74,6 @@ Object* Object::create_from_db_version(
       .mtime = version.mtime,
       .delete_at = version.delete_time};
   result->attrs = version.attrs;
-  return result;
-}
-
-Object* Object::create_from_db_version(
-    const std::string& object_name, const sqlite::DBObjectsListItem& version
-) {
-  Object* result = new Object(
-      rgw_obj_key(object_name, sqlite::get_version_id(version)),
-      sqlite::get_uuid(version)
-  );
-  result->deleted =
-      (sqlite::get_version_type(version) == VersionType::DELETE_MARKER);
-  result->version_id = sqlite::get_id(version);
-  result->meta = {
-      .size = sqlite::get_size(version),
-      .etag = sqlite::get_etag(version),
-      .mtime = sqlite::get_mtime(version),
-      .delete_at = sqlite::get_delete_time(version)};
-  result->attrs = sqlite::get_attrs(version);
-  return result;
-}
-
-Object* Object::create_for_multipart(const std::string& name) {
-  Object* result = new Object(name, UUIDPath::create().get_uuid());
   return result;
 }
 
@@ -281,14 +242,14 @@ void Object::delete_object_data(SFStore* store) const {
   std::filesystem::remove(folder_path, delete_folder_error);
 }
 
-ObjectRef Bucket::create_version(const rgw_obj_key& key) const {
+std::unique_ptr<Object> Bucket::create_version(const rgw_obj_key& key) const {
   // even if a specific version was not asked we generate one
   // non-versioned bucket objects will also have a version_id
   auto version_id = key.instance;
   if (version_id.empty()) {
     version_id = generate_new_version_id(store->ceph_context());
   }
-  ObjectRef result;
+  std::unique_ptr<Object> result;
   sqlite::SQLiteVersionedObjects objs_versions(store->db_conn);
   // create objects in a transaction.
   // That way threads trying to create the same object in parallel will be
@@ -302,7 +263,7 @@ ObjectRef Bucket::create_version(const rgw_obj_key& key) const {
   return result;
 }
 
-ObjectRef Bucket::get(const rgw_obj_key& key) const {
+std::unique_ptr<Object> Bucket::get(const rgw_obj_key& key) const {
   auto maybe_result = Object::try_fetch_from_database(
       store, key.name, info.bucket.bucket_id, key.instance,
       get_info().versioning_enabled()
@@ -312,24 +273,7 @@ ObjectRef Bucket::get(const rgw_obj_key& key) const {
     throw UnknownObjectException();
   }
 
-  return std::shared_ptr<Object>(maybe_result);
-}
-
-std::vector<ObjectRef> Bucket::get_all() const {
-  std::vector<ObjectRef> result;
-  sqlite::SQLiteVersionedObjects db_versioned_objs(store->db_conn);
-  // get the list of objects and its last version (filters deleted versions)
-  // if an object has all versions deleted it is also filtered
-  auto objects =
-      db_versioned_objs.list_last_versioned_objects(info.bucket.bucket_id);
-  for (const auto& db_obj : objects) {
-    if (sqlite::get_object_state(db_obj) == ObjectState::COMMITTED) {
-      result.push_back(std::shared_ptr<Object>(
-          Object::create_from_db_version(sqlite::get_name(db_obj), db_obj)
-      ));
-    }
-  }
-  return result;
+  return std::unique_ptr<Object>(maybe_result);
 }
 
 bool Bucket::delete_object(
@@ -366,7 +310,7 @@ bool Bucket::delete_object(
 std::string Bucket::create_non_existing_object_delete_marker(
     const rgw_obj_key& key
 ) const {
-  auto obj = std::shared_ptr<Object>(
+  auto obj = std::unique_ptr<Object>(
       Object::create_commit_delete_marker(key, store, info.bucket.bucket_id)
   );
   // create the delete marker
@@ -394,9 +338,7 @@ bool Bucket::_undelete_object(
     // only remove the delete marker if the requested version id is the last one
     if (!key.instance.empty() && (key.instance == last_version.version_id)) {
       // remove the delete marker and get the previous version in a transaction
-      sqlite_versioned_objects.delete_version_and_get_previous_transact(
-          last_version.object_id, last_version.id
-      );
+      sqlite_versioned_objects.delete_version(last_version.id);
     }
   }
   return true;
@@ -408,6 +350,11 @@ bool Bucket::_delete_object_non_versioned(
 ) const {
   auto version_to_delete =
       db_versioned_objs.get_last_versioned_object(obj.path.get_uuid());
+  if (!version_to_delete.has_value()) {
+    // if there is no latest version to delete, assume that we are
+    // already deleted and do nothing
+    return true;
+  }
   return _delete_object_version(db_versioned_objs, *version_to_delete);
 }
 
